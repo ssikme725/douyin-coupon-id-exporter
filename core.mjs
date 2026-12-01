@@ -90,6 +90,7 @@ export function buildXlsx(coupon) {
     `<row r="1">${textCell('A1', '抖音优惠券商品 ID 清单', 1)}</row>`,
     `<row r="2">${textCell('A2', `优惠券：${coupon.name}`)}${textCell('B2', `优惠券 ID：${coupon.id}`)}</row>`,
     `<row r="3">${textCell('A3', `商品数量：${coupon.ids.length} 个`)}${textCell('B3', '商品 ID 按文本保存')}</row>`,
+    ...(coupon.exportSummary ? [`<row r="4">${textCell('A4', '导出说明')}${textCell('B4', coupon.exportSummary)}</row>`] : []),
     `<row r="5">${textCell('A5', '序号', 2)}${textCell('B5', '商品ID', 2)}</row>`
   ];
   coupon.ids.forEach((id, index) => rows.push(`<row r="${index + 6}"><c r="A${index + 6}"><v>${index + 1}</v></c>${textCell(`B${index + 6}`, id)}</row>`));

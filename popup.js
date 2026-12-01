@@ -36,8 +36,11 @@ button.addEventListener('click', async () => {
     const { couponId, tabId, responseText, pageText } = await readCouponFromCurrentPage();
     const coupon = parseCouponResponse(responseText, couponId, { allowMissingProducts: true });
     const total = readSelectedCount(pageText);
+    let complete = total !== null && coupon.ids.length === total;
+    let warnings = [];
     if (total === null || coupon.ids.length !== total) {
       setStatus(`详情返回 ${coupon.ids.length} 个商品，正在分批读取完整列表，请保持弹窗打开…`);
+      try {
       const [result] = await chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN',
@@ -45,23 +48,26 @@ button.addEventListener('click', async () => {
         func: collectCouponScope
       });
       const collected = result?.result;
-      if (collected?.error) throw new Error(collected.error);
-      if (!collected) throw new Error('浏览器未返回商品分页结果，请刷新优惠券页面后重试。');
-      if (!collected || !Array.isArray(collected.ids) ||
-          !Number.isSafeInteger(collected.total) || collected.total < 1 || !collected.ids.length ||
-          !Number.isSafeInteger(collected.received) || collected.received < 0 ||
-          !Number.isSafeInteger(collected.recoveredFromDetail) || collected.recoveredFromDetail < 0 ||
-          collected.received + collected.recoveredFromDetail !== collected.total ||
-          collected.verifiedRecords !== collected.total || collected.ids.length > collected.total ||
-          (collected.recoveredFromDetail > 0 && collected.ids.length !== collected.total) ||
-          collected.ids.some(id => typeof id !== 'string' || !/^\d{16,20}$/.test(id)) ||
-          new Set(collected.ids).size !== collected.ids.length ||
-          (total !== null && collected.total !== total) ||
-          coupon.ids.some(id => !collected.ids.includes(id))) {
-        throw new Error(`完整商品列表核对失败（页面 ${total ?? '未知'}，分页 ${collected.received ?? '未知'}，补回 ${collected.recoveredFromDetail ?? '未知'}，总数 ${collected.total ?? '未知'}），未生成不完整文件。`);
+      if (!collected) throw new Error('浏览器未返回商品分页结果。');
+      if (collected.error) warnings.push(collected.error);
+      if (Array.isArray(collected.warnings)) warnings.push(...collected.warnings);
+      const captured = Array.isArray(collected.ids)
+        ? collected.ids.filter(id => typeof id === 'string' && /^\d{16,20}$/.test(id)) : [];
+      coupon.ids = [...new Set([...coupon.ids, ...captured])];
+      complete = collected.complete === true && !warnings.length &&
+        captured.length === new Set(captured).size && captured.length === collected.ids?.length &&
+        coupon.ids.length <= collected.verifiedRecords &&
+        collected.verifiedRecords === collected.total && (total === null || total === collected.total);
+      } catch (error) {
+        complete = false;
+        warnings.push(error?.message || '分页读取中断，已保留详情中的商品 ID。');
       }
-      coupon.ids = collected.ids;
     }
+    if (!coupon.ids.length) throw new Error(warnings.join('；') || '未抓到有效商品 ID，请刷新页面后重试。');
+    const expectedText = total === null ? '未知' : String(total);
+    const summary = complete ? `已核对完整，导出 ${coupon.ids.length} 个去重商品 ID`
+      : `已导出 ${coupon.ids.length} 个去重商品 ID；页面显示 ${expectedText} 条，数量未完整核对`;
+    coupon.exportSummary = `${summary}${warnings.length ? `；${[...new Set(warnings)].join('；')}` : ''}`;
     // Do not download a result after the tab navigated to another coupon/login page.
     const currentTab = await chrome.tabs.get(tabId);
     const currentUrl = new URL(currentTab.url || 'about:blank');
@@ -75,12 +81,12 @@ button.addEventListener('click', async () => {
     const downloadUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = downloadUrl;
-    link.download = `抖音优惠券_${couponId}_商品ID_${coupon.ids.length}个.xlsx`;
+    link.download = `抖音优惠券_${couponId}_商品ID_${coupon.ids.length}个${complete ? '' : '_部分结果'}.xlsx`;
     document.body.append(link);
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(downloadUrl), 30000);
-    setStatus(`已完整读取并导出 ${coupon.ids.length} 个去重商品 ID。`);
+    setStatus(`${summary}。`);
   } catch (error) {
     setStatus(error?.message || '导出失败，请刷新优惠券页面后重试。', true);
   } finally {

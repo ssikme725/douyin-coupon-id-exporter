@@ -1,16 +1,17 @@
-// This is the read-only pagination endpoint used by the coupon detail page itself.
-// Self-contained because chrome.scripting serializes the function into MAIN world.
+// Self-contained: Chrome serializes this function into the coupon's MAIN world.
+// Always retain valid IDs already read, even when later pages fail.
 export async function collectCouponScope(couponId, expectedTotal, detailIds = [], returnErrors = false) {
-  try {
   const size = 20;
-  const ids = new Set(), rowKeys = new Set();
-  let total = null, received = 0, firstPageSignature;
+  const validId = id => typeof id === 'string' && /^\d{16,20}$/.test(id);
+  const detail = new Set(Array.isArray(detailIds) ? detailIds.filter(validId) : []);
+  const ids = new Set(), rowKeys = new Set(), warnings = new Set();
+  let total = null, received = 0, firstPageSignature, completed = false;
   const rowKey = item => JSON.stringify([item.product_id, item.channel_type ?? 0, String(item.channel_id ?? 0)]);
   const assertPage = () => {
     const url = new URL(location.href);
     if (url.hostname !== 'fxg.jinritemai.com' ||
         !url.pathname.includes('/marketing/coupon/detail') || url.searchParams.get('id') !== couponId) {
-      throw new Error('优惠券页面已切换或登录已失效，请重新导出。');
+      throw new Error('优惠券页面已切换或登录已失效，已保留此前读取的 ID。');
     }
   };
   const readPage = async page => {
@@ -23,7 +24,7 @@ export async function collectCouponScope(couponId, expectedTotal, detailIds = []
       const response = await fetch(`/marketing/coupons/v1/shopcoupons/get_coupon_scope?${params}`, {
         credentials: 'include', signal: controller.signal
       });
-      if (!response.ok) throw new Error(`商品分页请求失败（${response.status}），请稍后重试。`);
+      if (!response.ok) throw new Error(`商品分页请求失败（${response.status}）`);
       const text = await response.text();
       const payload = JSON.parse(text.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
         token => /^-?\d{16,}$/.test(token) ? `"${token}"` : token));
@@ -35,55 +36,54 @@ export async function collectCouponScope(couponId, expectedTotal, detailIds = []
       return payload.data;
     } finally { clearTimeout(timer); }
   };
-  for (let page = 1; ; page++) {
-    const data = await readPage(page);
-    if (total === null) total = data.total;
-    if (data.total !== total || (expectedTotal !== null && total !== expectedTotal)) {
-      throw new Error('商品总数与页面不一致或在导出期间变化，请刷新后重试。');
-    }
-    // The API can omit an unavailable product within a page while its total still
-    // counts that product. Page offsets must not depend on the returned row count.
-    const expectedSize = Math.min(size, total - (page - 1) * size);
-    if (data.goods.length > expectedSize) throw new Error('商品分页条数超过预期，未生成不完整文件。');
-    if (page === 1) firstPageSignature = JSON.stringify(data.goods.map(rowKey));
-    for (const item of data.goods) {
-      const id = item.product_id;
-      if (typeof id !== 'string' || !/^\d{16,20}$/.test(id)) throw new Error('商品 ID 格式异常。');
-      const key = rowKey(item);
-      if (rowKeys.has(key)) throw new Error('商品分页返回了重复记录，未生成不完整文件。');
-      rowKeys.add(key);
-      ids.add(id);
-    }
-    received += data.goods.length;
-    if (page === Math.ceil(total / size)) {
-      // Re-read the first page to detect common mid-export list changes.
-      const first = await readPage(1);
-      if (first.total !== total || JSON.stringify(first.goods.map(rowKey)) !== firstPageSignature) {
-        throw new Error('商品列表在导出期间变化，请重新导出。');
+  try {
+    for (let page = 1; ; page++) {
+      const data = await readPage(page);
+      if (total === null) total = data.total;
+      if (data.total !== total || (expectedTotal !== null && total !== expectedTotal)) {
+        warnings.add('商品总数与页面不一致或在导出期间变化。');
       }
-      if (!Array.isArray(detailIds) || detailIds.some(id => typeof id !== 'string' || !/^\d{16,20}$/.test(id))) {
-        throw new Error('详情商品 ID 格式异常。');
+      const expectedSize = Math.min(size, total - (page - 1) * size);
+      if (data.goods.length > expectedSize) warnings.add(`第 ${page} 页条数超过预期。`);
+      if (page === 1) firstPageSignature = JSON.stringify(data.goods.map(rowKey));
+      let newRows = 0;
+      for (const item of data.goods) {
+        if (!validId(item?.product_id)) { warnings.add('已跳过格式异常的商品 ID。'); continue; }
+        const key = rowKey(item);
+        if (rowKeys.has(key)) { warnings.add('分页出现重复记录，已去重。'); continue; }
+        rowKeys.add(key);
+        ids.add(item.product_id);
+        received++;
+        newRows++;
       }
-      const missing = [...new Set(detailIds)].filter(id => !ids.has(id));
-      const shortage = total - received;
-      // Only recover a short response if all rows represent distinct products and
-      // the independent detail list fills precisely the shortfall, with no extras.
-      if (shortage > 0) {
-        if (ids.size !== received || missing.length !== shortage) {
-          throw new Error(`商品数量核对失败：分页 ${received}/${total} 条，详情可补回 ${missing.length} 个，未生成不完整文件。`);
+      if (data.goods.length && !newRows) throw new Error(`第 ${page} 页没有新的有效记录，已停止重复读取。`);
+      if (page >= Math.ceil(total / size)) {
+        const first = await readPage(1);
+        if (first.total !== total || JSON.stringify(first.goods.map(rowKey)) !== firstPageSignature) {
+          warnings.add('商品列表在导出期间变化。');
         }
-        missing.forEach(id => ids.add(id));
-      } else if (missing.length) {
-        throw new Error(`详情与完整分页存在 ${missing.length} 个商品差异，请刷新后重试。`);
+        completed = true;
+        break;
       }
-      return { ids: [...ids], total, received, recoveredFromDetail: shortage, verifiedRecords: received + shortage };
+      await new Promise(resolve => setTimeout(resolve, 80));
     }
-    await new Promise(resolve => setTimeout(resolve, 80));
-  }
   } catch (error) {
-    // Some Chromium versions expose rejected injected promises as result: undefined.
-    // Return an explicit serializable error for the popup instead.
-    if (returnErrors) return { error: error?.message || String(error || '商品分页读取失败。') };
-    throw error;
+    warnings.add(error?.message || String(error || '商品分页读取失败。'));
   }
+  const recoveredFromDetail = [...detail].filter(id => !ids.has(id)).length;
+  // Preserve every valid ID from either source; never invent or pad missing IDs.
+  detail.forEach(id => ids.add(id));
+  const verifiedRecords = received + recoveredFromDetail;
+  const targetTotal = expectedTotal ?? total;
+  if (!ids.size) {
+    const message = [...warnings].join('；') || '未抓到有效商品 ID，无法生成清单。';
+    if (returnErrors) return { error: message, ids: [], total: targetTotal, complete: false, warnings: [...warnings] };
+    throw new Error(message);
+  }
+  if (targetTotal !== null && verifiedRecords !== targetTotal) {
+    warnings.add(`已读取 ${verifiedRecords}/${targetTotal} 条记录，商品 ID 已去重。`);
+  }
+  const complete = completed && warnings.size === 0 && targetTotal !== null && verifiedRecords === targetTotal;
+  return { ids: [...ids], total: targetTotal, received, recoveredFromDetail, verifiedRecords,
+    complete, warnings: [...warnings] };
 }
