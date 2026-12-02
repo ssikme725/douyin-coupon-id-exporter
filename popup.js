@@ -1,5 +1,6 @@
 import { parseCouponResponse, buildXlsx, readSelectedCount } from './core.mjs';
 import { collectCouponScope } from './scope-reader.mjs';
+import { readCouponDetails } from './detail-reader.mjs';
 
 const button = document.getElementById('export');
 const status = document.getElementById('status');
@@ -15,49 +16,60 @@ async function readCouponFromCurrentPage() {
   if (url.hostname !== 'fxg.jinritemai.com' || !url.pathname.includes('/marketing/coupon/detail') || !/^\d+$/.test(couponId || '')) {
     throw new Error('请先打开抖店的优惠券详情页。');
   }
-  const [injection] = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    world: 'MAIN',
-    args: [couponId],
-    func: async id => {
-      const response = await fetch(`/marketing/coupons/v1/shopcoupons/${id}`, { credentials: 'include' });
-      if (!response.ok) throw new Error(`后台请求失败（${response.status}）`);
-      return { responseText: await response.text(), pageText: document.body.innerText };
-    }
-  });
-  if (typeof injection?.result?.responseText !== 'string') throw new Error('未能读取优惠券数据，请确认已登录并刷新页面。');
-  return { couponId, tabId: tab.id, ...injection.result };
+  let injection;
+  try {
+    [injection] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: 'MAIN',
+      args: [couponId],
+      func: readCouponDetails
+    });
+  } catch (error) {
+    injection = { result: { error: error?.message || '详情读取失败，已尝试分页读取。' } };
+  }
+  const result = injection?.result || { error: '未能读取详情数据，已尝试分页读取。' };
+  if (result.fatal) throw new Error(result.error);
+  return { couponId, tabId: tab.id, pageText: '', ...result };
 }
 
 button.addEventListener('click', async () => {
   button.disabled = true;
   setStatus('正在读取优惠券商品…');
   try {
-    const { couponId, tabId, responseText, pageText } = await readCouponFromCurrentPage();
-    const coupon = parseCouponResponse(responseText, couponId, { allowMissingProducts: true });
+    const { couponId, tabId, responseText, pageText, name, error: detailError } = await readCouponFromCurrentPage();
+    let coupon = { id: couponId, name: name || '', ids: [], warnings: detailError ? [detailError] : [] };
+    if (typeof responseText === 'string') {
+      try {
+        coupon = parseCouponResponse(responseText, couponId, { allowMissingProducts: true });
+        coupon.name ||= name || '';
+      } catch (error) {
+        if (error?.code === 'COUPON_MISMATCH') throw error;
+        coupon.warnings.push(error?.message || '详情无法解析，已尝试分页读取。');
+      }
+    }
     const total = readSelectedCount(pageText);
-    let complete = total !== null && coupon.ids.length === total;
-    let warnings = [];
-    if (total === null || coupon.ids.length !== total) {
+    let warnings = [...coupon.warnings];
+    let complete = total !== null && coupon.ids.length === total && !warnings.length;
+    if (!complete) {
       setStatus(`详情返回 ${coupon.ids.length} 个商品，正在分批读取完整列表，请保持弹窗打开…`);
       try {
-      const [result] = await chrome.scripting.executeScript({
-        target: { tabId },
-        world: 'MAIN',
-        args: [couponId, total, coupon.ids, true],
-        func: collectCouponScope
-      });
-      const collected = result?.result;
-      if (!collected) throw new Error('浏览器未返回商品分页结果。');
-      if (collected.error) warnings.push(collected.error);
-      if (Array.isArray(collected.warnings)) warnings.push(...collected.warnings);
-      const captured = Array.isArray(collected.ids)
-        ? collected.ids.filter(id => typeof id === 'string' && /^\d{16,20}$/.test(id)) : [];
-      coupon.ids = [...new Set([...coupon.ids, ...captured])];
-      complete = collected.complete === true && !warnings.length &&
-        captured.length === new Set(captured).size && captured.length === collected.ids?.length &&
-        coupon.ids.length <= collected.verifiedRecords &&
-        collected.verifiedRecords === collected.total && (total === null || total === collected.total);
+        const [result] = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          args: [couponId, total, coupon.ids, true],
+          func: collectCouponScope
+        });
+        const collected = result?.result;
+        if (!collected) throw new Error('浏览器未返回商品分页结果。');
+        if (collected.error) warnings.push(collected.error);
+        if (Array.isArray(collected.warnings)) warnings.push(...collected.warnings);
+        const captured = Array.isArray(collected.ids)
+          ? collected.ids.filter(id => typeof id === 'string' && /^\d{16,20}$/.test(id)) : [];
+        coupon.ids = [...new Set([...coupon.ids, ...captured])];
+        complete = collected.complete === true && !warnings.length &&
+          captured.length === new Set(captured).size && captured.length === collected.ids?.length &&
+          coupon.ids.length <= collected.verifiedRecords &&
+          collected.verifiedRecords === collected.total && (total === null || total === collected.total);
       } catch (error) {
         complete = false;
         warnings.push(error?.message || '分页读取中断，已保留详情中的商品 ID。');

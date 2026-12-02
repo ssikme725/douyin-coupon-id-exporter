@@ -1,5 +1,10 @@
 const encoder = new TextEncoder();
-const xmlEscape = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
+const xmlEscape = value => String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
+  .replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
+
+// Protect long integer tokens without changing quoted text or other number types.
+const parseLosslessJson = text => JSON.parse(text.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+  token => /^\d{16,}$/.test(token) ? `"${token}"` : token));
 
 export function readSelectedCount(text) {
   const counts = [...String(text).matchAll(/已选数量\s*[:：]?\s*([\d,，]+)\s*个?/g)]
@@ -10,17 +15,42 @@ export function readSelectedCount(text) {
 
 export function parseCouponResponse(responseText, couponId, { allowMissingProducts = false } = {}) {
   // Quote long integer tokens before JSON.parse; never change digits inside strings.
-  const payload = JSON.parse(responseText.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
-    token => /^-?\d{16,}$/.test(token) ? `"${token}"` : token));
+  const payload = parseLosslessJson(responseText);
   if (payload.code !== 0 || !payload.data) throw new Error('后台没有返回有效的优惠券数据。');
   const data = payload.data;
-  if (String(data.coupon_meta_id) !== String(couponId)) throw new Error('优惠券 ID 与页面不一致。');
-  const detail = typeof data.type_detail === 'string' ? data.type_detail : JSON.stringify(data.type_detail ?? null);
-  // 19 位商品 ID 超过 JavaScript 安全整数范围，直接从原始文本提取。
-  const ids = [...detail.matchAll(/"product_id"\s*:\s*"?(\d+)"?/g)].map(match => match[1]);
+  if (String(data.coupon_meta_id) !== String(couponId)) {
+    const error = new Error('优惠券 ID 与页面不一致。');
+    error.code = 'COUPON_MISMATCH';
+    throw error;
+  }
+  const warnings = [];
+  let detail = data.type_detail;
+  if (typeof detail === 'string') {
+    try { detail = parseLosslessJson(detail); } catch {
+      if (!allowMissingProducts) throw new Error('商品明细格式异常。');
+      warnings.push('详情商品明细无法解析，已尝试改用分页读取。');
+      detail = null;
+    }
+  }
+  const ids = [], pending = [detail];
+  let invalidCount = 0;
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== 'object') continue;
+    if (Array.isArray(value)) {
+      for (let index = value.length - 1; index >= 0; index--) pending.push(value[index]);
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(value, 'product_id')) {
+      if (typeof value.product_id === 'string' && /^\d{16,20}$/.test(value.product_id)) ids.push(value.product_id);
+      else invalidCount++;
+    }
+    const children = Object.values(value).filter(child => child && typeof child === 'object');
+    for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]);
+  }
+  if (invalidCount) warnings.push(`详情中 ${invalidCount} 条异常商品 ID 已跳过。`);
   if (!ids.length && !allowMissingProducts) throw new Error('该优惠券没有可导出的指定商品 ID。');
-  if (ids.some(id => !/^\d{16,20}$/.test(id))) throw new Error('商品 ID 格式异常。');
-  return { id: String(couponId), name: String(data.coupon_name || ''), ids: [...new Set(ids)] };
+  return { id: String(couponId), name: String(data.coupon_name || ''), ids: [...new Set(ids)], warnings };
 }
 
 function crc32(bytes) {

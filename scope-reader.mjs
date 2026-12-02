@@ -6,7 +6,7 @@ export async function collectCouponScope(couponId, expectedTotal, detailIds = []
   const detail = new Set(Array.isArray(detailIds) ? detailIds.filter(validId) : []);
   const ids = new Set(), rowKeys = new Set(), warnings = new Set();
   let total = null, received = 0, firstPageSignature, completed = false;
-  const rowKey = item => JSON.stringify([item.product_id, item.channel_type ?? 0, String(item.channel_id ?? 0)]);
+  const rowKey = item => JSON.stringify([item?.product_id, item?.channel_type ?? 0, String(item?.channel_id ?? 0)]);
   const assertPage = () => {
     const url = new URL(location.href);
     if (url.hostname !== 'fxg.jinritemai.com' ||
@@ -46,9 +46,10 @@ export async function collectCouponScope(couponId, expectedTotal, detailIds = []
       const expectedSize = Math.min(size, total - (page - 1) * size);
       if (data.goods.length > expectedSize) warnings.add(`第 ${page} 页条数超过预期。`);
       if (page === 1) firstPageSignature = JSON.stringify(data.goods.map(rowKey));
-      let newRows = 0;
+      let newRows = 0, validRows = 0;
       for (const item of data.goods) {
         if (!validId(item?.product_id)) { warnings.add('已跳过格式异常的商品 ID。'); continue; }
+        validRows++;
         const key = rowKey(item);
         if (rowKeys.has(key)) { warnings.add('分页出现重复记录，已去重。'); continue; }
         rowKeys.add(key);
@@ -56,7 +57,7 @@ export async function collectCouponScope(couponId, expectedTotal, detailIds = []
         received++;
         newRows++;
       }
-      if (data.goods.length && !newRows) throw new Error(`第 ${page} 页没有新的有效记录，已停止重复读取。`);
+      if (validRows && !newRows) throw new Error(`第 ${page} 页没有新的有效记录，已停止重复读取。`);
       if (page >= Math.ceil(total / size)) {
         const first = await readPage(1);
         if (first.total !== total || JSON.stringify(first.goods.map(rowKey)) !== firstPageSignature) {

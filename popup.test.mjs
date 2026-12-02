@@ -3,12 +3,14 @@ import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import { parseCouponResponse, buildXlsx, readSelectedCount } from './core.mjs';
 import { collectCouponScope } from './scope-reader.mjs';
+import { readCouponDetails } from './detail-reader.mjs';
 
 const source = (await fs.readFile(new URL('./popup.js', import.meta.url), 'utf8')).replace(/^import .*;\r?\n/gm, '');
 const couponId = '9999999999999999999';
 const allIds = Array.from({ length: 1001 }, (_, i) => String(8000000000000000000n + BigInt(i)));
 async function exportFixture({ apiCount = 500, total = 1001, collected = allIds,
-  collectionError, switched = false, recovered = 0, serializedError, emptyResult = false } = {}) {
+  collectionError, switched = false, recovered = 0, serializedError, emptyResult = false,
+  detailFailure = false, detailText, detailResult } = {}) {
   let onClick, blob, downloadName, downloads = 0, requests = 0;
   const button = { addEventListener(_, callback) { onClick = callback; } };
   const status = { textContent: '', classList: { toggle() {} } };
@@ -24,12 +26,16 @@ async function exportFixture({ apiCount = 500, total = 1001, collected = allIds,
     scripting: {
       executeScript: async ({ func, args }) => {
         requests++;
-        if (requests === 1) return [{ result: {
-          responseText: JSON.stringify({ code: 0, data: {
+        if (requests === 1) {
+          assert.equal(func, readCouponDetails);
+          if (detailFailure) throw new Error('详情注入请求失败');
+          return [{ result: detailResult || {
+          responseText: detailText ?? JSON.stringify({ code: 0, data: {
             coupon_meta_id: couponId, type_detail: JSON.stringify(allIds.slice(0, apiCount).map(product_id => ({ product_id })))
           } }),
           pageText: `已选数量 ${total} 个`
         } }];
+        }
         assert.equal(func, collectCouponScope);
         assert.equal(args[3], true);
         assert.equal(args[2].length, apiCount);
@@ -43,7 +49,7 @@ async function exportFixture({ apiCount = 500, total = 1001, collected = allIds,
     }
   };
   vm.runInNewContext(source, {
-    parseCouponResponse, buildXlsx, collectCouponScope, readSelectedCount, chrome,
+    parseCouponResponse, buildXlsx, collectCouponScope, readCouponDetails, readSelectedCount, chrome,
     URL: TestURL, Blob, setTimeout() {},
     document: {
       getElementById: id => id === 'export' ? button : status,
@@ -95,4 +101,27 @@ const writtenPartialIds = [...partialXml.matchAll(/<c r="B(\d+)" t="inlineStr"><
 assert.deepEqual(writtenPartialIds, allIds.slice(0, 982));
 const noIds = await exportFixture({ apiCount: 0, collected: [] });
 assert.equal(noIds.downloads, 0);
+for (const options of [
+  { detailFailure: true },
+  { detailText: '<html>临时服务异常</html>' },
+  { detailResult: { error: '详情请求超时', pageText: '已选数量 1001 个' } },
+  { detailText: JSON.stringify({ code: 0, data: { coupon_meta_id: couponId, type_detail: '[invalid' } }) }
+]) {
+  const result = await exportFixture({ apiCount: 0, ...options });
+  assert.equal(result.downloads, 1);
+  assert.equal(result.requests, 2);
+  assert.ok(new TextDecoder().decode(await result.blob.arrayBuffer()).includes(allIds.at(-1)));
+}
+const mismatch = await exportFixture({ detailText: JSON.stringify({ code: 0, data: {
+  coupon_meta_id: '8888888888888888888', type_detail: '[]' } }) });
+assert.equal(mismatch.downloads, 0);
+assert.equal(mismatch.requests, 1);
+const fatal = await exportFixture({ detailResult: { fatal: true, error: '页面已切换' } });
+assert.equal(fatal.downloads, 0);
+assert.equal(fatal.requests, 1);
+const mixedIds = await exportFixture({ apiCount: 1, detailText: JSON.stringify({ code: 0, data: {
+  coupon_meta_id: couponId, type_detail: JSON.stringify([{ product_id: '123' }, { product_id: allIds[0] }]) } }) });
+assert.equal(mixedIds.downloads, 1);
+assert.match(mixedIds.downloadName, /部分结果/);
+assert.match(new TextDecoder().decode(await mixedIds.blob.arrayBuffer()), /异常商品 ID 已跳过/);
 console.log('通过：982/983条实际触发Excel下载并写入说明；请求失败导出已读500个；完整结果和零ID、页面身份保护。');

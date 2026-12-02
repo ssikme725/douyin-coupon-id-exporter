@@ -6,7 +6,8 @@ import { readSelectedCount } from './core.mjs';
 const couponId = '9999999999999999999';
 function fixture({ count = 1001, changeTotal = false, repeatPage = false, missingRow = false,
   badId = false, httpFailure = false, loggedOut = false, navigate = false, changeFirst = false,
-  channels = false, timeout = false, numericIds = false, missingLast = false, emptyFirst = false, failPage = 0 } = {}) {
+  channels = false, timeout = false, numericIds = false, missingLast = false, emptyFirst = false, failPage = 0,
+  nullFirstRow = false, invalidFirstPage = false } = {}) {
   const ids = Array.from({ length: count }, (_, i) => String(8000000000000000000n + BigInt(i)));
   const goods = ids.map(product_id => ({ product_id, channel_type: 0, channel_id: 0 }));
   if (channels) goods[1] = { product_id: ids[0], channel_type: 1, channel_id: '7777777777777777777' };
@@ -35,6 +36,8 @@ function fixture({ count = 1001, changeTotal = false, repeatPage = false, missin
       }, { once: true }));
       if (navigate && page === 2) location.href = 'https://fxg.jinritemai.com/login/common';
       let rows = goods.slice((page - 1) * size, page * size);
+      if (page === 1 && nullFirstRow) rows[0] = null;
+      if (page === 1 && invalidFirstPage) rows = rows.map(() => ({ product_id: 'invalid' }));
       if (repeatPage && page === 2) rows = goods.slice(0, size);
       if (missingRow && page === 2) rows = rows.slice(1);
       if (missingLast && page === Math.ceil(count / size)) rows = rows.slice(1);
@@ -119,5 +122,11 @@ const interruptedResult = await interrupted.run();
 assert.deepEqual(Array.from(interruptedResult.ids), interrupted.ids.slice(0, 40));
 assert.equal(interruptedResult.complete, false);
 assert.match(interruptedResult.warnings.join('；'), /429/);
+const nullRow = fixture({ count: 61, nullFirstRow: true });
+const nullRowResult = await nullRow.run();
+assert.deepEqual(Array.from(nullRowResult.ids), nullRow.ids.slice(1));
+assert.equal(nullRowResult.complete, false);
+const invalidPage = fixture({ count: 61, invalidFirstPage: true });
+assert.deepEqual(Array.from((await invalidPage.run()).ids), invalidPage.ids.slice(20));
 console.log('通过：982/983条照常返回982个；缺页、格式异常和中途失败保留已读ID；详情补齐、超额和去重均标注实际状态。');
 console.log('通过：1/500/501/1001/4041/5000 条接口分页、渠道去重、长整数精度、末页完整性、重复/缺页/总数变化/登录失效/超时/页面切换。');
