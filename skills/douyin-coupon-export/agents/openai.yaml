@@ -1,0 +1,3 @@
+interface:
+  display_name: "抖店优惠券商品 ID 导出"
+  short_description: "只读导出抖店优惠券关联商品，核对渠道明细并生成去重的 Excel 清单"
